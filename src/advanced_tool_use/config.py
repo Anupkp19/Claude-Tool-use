@@ -27,6 +27,7 @@ class ConfigError(ValueError):
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 LOG_FORMATS = ("text", "json")
+CATALOGS = ("demo", "large")
 
 
 def _get_int(env: Mapping[str, str], key: str, default: int, minimum: int = 1) -> int:
@@ -93,6 +94,21 @@ class Settings:
     tool_workers: int = 8
     log_level: str = "INFO"
     log_format: str = "text"
+    # Send each tool's input_examples (the article's third pattern).
+    input_examples: bool = True
+    # "demo": the 16 demo tools. "large": the demo tools plus ~350 generated ones.
+    catalog: str = "demo"
+    # Hard spend limits, enforced before every request (see budget.py).
+    budget_usd: float = 3.0  # per run of the CLI
+    spend_cap_usd: float = 8.0  # across all runs, tracked in the ledger file
+    ledger_path: str = ".atu/spend.json"
+
+    def __post_init__(self) -> None:
+        if self.budget_usd > self.spend_cap_usd:
+            raise ConfigError(
+                f"ATU_BUDGET_USD ({self.budget_usd}) cannot be above "
+                f"ATU_SPEND_CAP_USD ({self.spend_cap_usd})"
+            )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -119,4 +135,9 @@ class Settings:
             tool_workers=_get_int(e, "ATU_TOOL_WORKERS", cls.tool_workers),
             log_level=(e.get("ATU_LOG_LEVEL") or cls.log_level).strip().upper(),
             log_format=_get_choice(e, "ATU_LOG_FORMAT", cls.log_format, LOG_FORMATS),
+            input_examples=_get_bool(e, "ATU_INPUT_EXAMPLES", True),
+            catalog=_get_choice(e, "ATU_CATALOG", cls.catalog, CATALOGS),
+            budget_usd=_get_float(e, "ATU_BUDGET_USD", cls.budget_usd),
+            spend_cap_usd=_get_float(e, "ATU_SPEND_CAP_USD", cls.spend_cap_usd),
+            ledger_path=(e.get("ATU_LEDGER_PATH") or cls.ledger_path).strip(),
         )

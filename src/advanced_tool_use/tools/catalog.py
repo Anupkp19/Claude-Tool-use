@@ -22,6 +22,7 @@ from ..config import Settings, ToolSearchMode
 from ..registry import JSON, ToolRegistry, ToolSpec
 from ..search import make_search_tool
 from . import data
+from .large_catalog import large_catalog_tools
 
 _ticket_ids = itertools.count(1001)
 _lock = threading.Lock()
@@ -446,9 +447,11 @@ DEFERRED_TOOLS = [
 
 
 def build_registry(settings: Settings | None = None) -> ToolRegistry:
-    """The demo catalog, plus the custom search tool when ``ATU_TOOL_SEARCH=custom``."""
+    """The demo catalog (plus ~350 generated tools when ``ATU_CATALOG=large``), and the
+    custom search tool when ``ATU_TOOL_SEARCH=custom``."""
     settings = settings or Settings()
-    registry = ToolRegistry([*PROGRAMMATIC_TOOLS, *DEFERRED_TOOLS])
+    extra = large_catalog_tools() if settings.catalog == "large" else []
+    registry = ToolRegistry([*PROGRAMMATIC_TOOLS, *DEFERRED_TOOLS, *extra])
     if settings.tool_search is ToolSearchMode.CUSTOM:
         registry.register(make_search_tool(s for s in registry.specs if s.defer_loading))
     return registry

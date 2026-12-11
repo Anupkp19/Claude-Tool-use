@@ -54,3 +54,9 @@ class FakeMessages:
 @pytest.fixture
 def settings() -> Settings:
     return Settings(max_iterations=6, tool_timeout_s=2.0)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_ledger(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """Never touch a real spend ledger from tests."""
+    monkeypatch.setenv("ATU_LEDGER_PATH", str(tmp_path / "spend.json"))

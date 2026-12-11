@@ -108,13 +108,13 @@ class ToolSpec:
             path = "/".join(str(p) for p in errors[0].path) or "<root>"
             raise ToolInputError(f"invalid input at {path}: {errors[0].message}")
 
-    def to_api(self, *, defer: bool, programmatic: bool) -> JSON:
+    def to_api(self, *, defer: bool, programmatic: bool, examples: bool = True) -> JSON:
         tool: JSON = {
             "name": self.name,
             "description": self.description,
             "input_schema": self.input_schema,
         }
-        if self.input_examples:
+        if examples and self.input_examples:
             tool["input_examples"] = list(self.input_examples)
         if defer:
             tool["defer_loading"] = True
@@ -165,7 +165,12 @@ class ToolRegistry:
             out.setdefault(spec.category, []).append(spec.name)
         return out
 
-    def api_tools(self, search: ToolSearchMode, programmatic_tool_calling: bool) -> list[JSON]:
+    def api_tools(
+        self,
+        search: ToolSearchMode,
+        programmatic_tool_calling: bool,
+        input_examples: bool = True,
+    ) -> list[JSON]:
         """Build the request's ``tools`` array.
 
         With search off, everything is loaded up front. Otherwise deferred tools are sent
@@ -183,6 +188,7 @@ class ToolRegistry:
                 spec.to_api(
                     defer=deferring and spec.defer_loading,
                     programmatic=programmatic_tool_calling and spec.programmatic,
+                    examples=input_examples,
                 )
             )
         if deferring and not any(

@@ -32,7 +32,64 @@ atu tools                 # print the exact `tools` array that is sent
 ```
 
 Exit codes: `0` finished, `1` stopped early (refusal or `max_tokens`), `2` config or auth problem,
-`3` API error after retries, `4` the agent hit its turn limit.
+`3` API error after retries, `4` the agent hit its turn limit, `5` stopped by the spend limit.
+
+Every command that calls the API is capped by a spend limit (see below). `atu spend` shows what
+has been spent so far.
+
+## Benchmark: with and without advanced tool use
+
+`atu bench` runs the same prompts in two modes against a large catalog of **364 tools**
+(the 16 demo tools plus 348 generated ones across 35 services such as Jira, Zendesk, Salesforce,
+Stripe, Datadog, PagerDuty, Okta, Kubernetes and GitLab; `tools/large_catalog.py`):
+
+| Mode | Tool definitions | Tool results | Input examples |
+| --- | --- | --- | --- |
+| `baseline` | all 364 sent on every request | every result goes into Claude's context | off |
+| `advanced` | 5 loaded, the rest found by tool search (BM25) | programmatic tool calling keeps bulk results in code | on |
+
+Scenarios: `search` (PTO balance + currency conversion), `support` (Zendesk + Stripe lookups),
+`budget` (20 people and ~2,000 expense rows) and `ticket` (a nested ticket with formats to get right).
+Every generated tool is a local stub, so nothing outside the Claude API is called or changed.
+
+```bash
+atu bench                                   # dry run: estimate only, free, nothing is sent
+atu bench --count-tokens                    # exact count of tool definitions (free endpoint, needs sign-in)
+atu bench --run                             # send real requests, capped by ATU_BUDGET_USD
+atu bench --run --model claude-sonnet-5-5   # cheaper model
+atu bench --run --scenario budget --budget 1.00
+```
+
+It prints input, cache-read, cache-write and output tokens, cost, and whether the right tools
+were called, side by side, and saves the full results as JSON in `bench-results/`.
+
+High-side estimate for a full run (all 4 scenarios, both modes, effort `medium`):
+
+| Model | Baseline | Advanced | Full run |
+| --- | --- | --- | --- |
+| `claude-opus-5-5` | $1.94 | $0.39 | **about $2.33** |
+| `claude-sonnet-5-5` | $0.97 | $0.19 | about $1.17 |
+| `claude-haiku-5-5` | $0.10 | $0.01 | about $0.11 |
+
+The estimate prices the conversation as uncached and assumes generous output, so real runs
+usually cost less. Code execution (used by programmatic tool calling) is billed by container time,
+separately from tokens; see Anthropic's pricing page.
+
+### Spend limits (enforced in code)
+
+- `ATU_BUDGET_USD` (default **$3.00**): the most one CLI run or one benchmark may spend.
+- `ATU_SPEND_CAP_USD` (default **$8.00**): the most all runs together may spend, tracked in a
+  local ledger file (`ATU_LEDGER_PATH`, default `.atu/spend.json`). A budget above the cap is refused.
+
+Before **every** request, `BudgetGuard` (`budget.py`) works out the most that request could cost:
+every input token at the full price (with a 25% margin) plus `max_tokens` of output. If that could
+take the run or the ledger over its limit, the run stops **before** the request is sent. After each
+response, the actual cost from `response.usage` is written to the ledger straight away.
+`atu bench --run` also refuses to start when the estimate is above what is left.
+Unknown models are refused, because their cost can't be limited.
+
+The ledger only sees what this tool spends. Set a spend limit in the Claude Console too, so other
+usage on the same account is covered.
 
 ## How each pattern is implemented
 
@@ -98,7 +155,9 @@ registered, because the API does not always reject a bad example.
 - **Refusal fallback**: server-side `fallbacks: "default"` (beta `server-side-fallback-2026-07-01`)
   retries a declined request on a fallback model. Turn off with `ATU_REFUSAL_FALLBACK=false`.
   `stop_reason == "refusal"` is still reported with its category.
-- **Prompt caching** on the system prompt (which also covers the tools rendered before it).
+- **Prompt caching** on the system prompt (which also covers the tools rendered before it), plus
+  automatic caching of the growing conversation, so earlier turns are re-read at the cache price.
+- **Spend limits** enforced before every request (`ATU_BUDGET_USD`, `ATU_SPEND_CAP_USD`).
 - **Adaptive thinking** with an explicit `effort` (`ATU_EFFORT`, default `high`).
 - **Observability**: per-turn token usage (including cache reads) and per-tool latency, as text
   or JSON log lines (`ATU_LOG_FORMAT=json`).
@@ -112,6 +171,8 @@ registered, because the API does not always reject a bad example.
 ```
 src/advanced_tool_use/
   config.py          Settings from environment variables
+  budget.py          Prices, cost from usage, spend ledger, BudgetGuard
+  bench.py           Baseline vs advanced benchmark and the offline estimate
   registry.py        ToolSpec / ToolRegistry: defer_loading, allowed_callers, input_examples
   search.py          Custom client-side tool search (BM25) returning tool_reference blocks
   agent.py           The agent loop: containers, parallel tools, approvals, pause_turn, refusals
@@ -119,6 +180,7 @@ src/advanced_tool_use/
   cli.py             `atu` command
   tools/
     catalog.py       Demo tool catalog (replace the handlers with your services)
+    large_catalog.py 348 generated tools across 35 services, for the benchmark
     data.py          Deterministic demo data
 tests/               Unit tests and an SDK wire test
 ```

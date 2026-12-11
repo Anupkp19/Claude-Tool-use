@@ -18,6 +18,7 @@ from typing import Any, Protocol, cast
 
 import anthropic
 
+from .budget import BudgetGuard, estimate_request_tokens
 from .config import Settings, ToolSearchMode
 from .registry import JSON, ToolOutcome, ToolRegistry
 
@@ -112,6 +113,7 @@ class ToolAgent:
         messages_api: MessagesAPI | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         approver: Approver = deny_all,
+        budget: BudgetGuard | None = None,
     ) -> None:
         self.registry = registry
         self.settings = settings or Settings.from_env()
@@ -125,14 +127,29 @@ class ToolAgent:
         else:
             self._api = messages_api
         self._approver = approver
+        self.budget = budget
         self.system_prompt = build_system_prompt(registry, self.settings, system_prompt)
         self._tools = registry.api_tools(
-            self.settings.tool_search, self.settings.programmatic_tool_calling
+            self.settings.tool_search,
+            self.settings.programmatic_tool_calling,
+            self.settings.input_examples,
         )
 
     # ------------------------------------------------------------------ request
 
     def _request(self, messages: list[JSON], container: str | None) -> Any:
+        kwargs = self.build_request(messages, container)
+        if self.budget is not None:
+            # Raises BudgetExceeded before anything is sent if the worst case doesn't fit.
+            self.budget.check(estimate_request_tokens(kwargs), self.settings.max_tokens)
+        response = self._api.create(**kwargs)
+        if self.budget is not None:
+            served_by = getattr(response, "model", None)
+            self.budget.record(response.usage, served_by if isinstance(served_by, str) else None)
+        return response
+
+    def build_request(self, messages: list[JSON], container: str | None = None) -> JSON:
+        """The keyword arguments for one Messages request (also used for cost estimates)."""
         s = self.settings
         kwargs: dict[str, Any] = {
             "model": s.model,
@@ -143,6 +160,9 @@ class ToolAgent:
                 {"type": "text", "text": self.system_prompt, "cache_control": {"type": "ephemeral"}}
             ],
             "messages": messages,
+            # Automatic caching: also caches the growing conversation (tool results included),
+            # so each turn re-reads earlier turns at the cache-read price.
+            "cache_control": {"type": "ephemeral"},
             "tools": self._tools,
             "thinking": {"type": "adaptive"},
             "output_config": {"effort": s.effort},
@@ -152,7 +172,7 @@ class ToolAgent:
         if s.refusal_fallback:
             kwargs["betas"] = [REFUSAL_FALLBACK_BETA]
             kwargs["fallbacks"] = "default"
-        return self._api.create(**kwargs)
+        return kwargs
 
     # ------------------------------------------------------------------ tools
 

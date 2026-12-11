@@ -24,3 +24,7 @@ htmlcov/
 .idea/
 .vscode/
 .DS_Store
+
+# Local spend ledger and benchmark output
+.atu/
+bench-results/
