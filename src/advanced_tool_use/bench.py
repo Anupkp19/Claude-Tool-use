@@ -1,27 +1,32 @@
 """Benchmark: the same prompts with and without the article's advanced tool use features.
 
-Two modes run against the same large catalog (~360 tools):
+Two modes run against the same large catalog (364 tools):
 
 * ``baseline`` - every tool definition is sent with every request, Claude calls each tool
   itself (every result lands in its context), and no input examples are sent.
 * ``advanced`` - tool search (BM25) with deferred tools, programmatic tool calling and
   input examples, as described in Anthropic's "advanced tool use" article.
 
-``estimate`` works offline and spends nothing: it builds the real requests, runs the stub
-tools a model would plausibly call, and prices the result on the high side. ``run`` sends
-real requests through a :class:`~advanced_tool_use.budget.BudgetGuard`, which stops before
-any request that could take the run over its budget.
+Each scenario has a grader that checks the answer against results computed from the same
+deterministic data, so the benchmark measures accuracy as well as tokens and cost.
+
+:func:`estimate` works offline and spends nothing: it builds the real requests, runs the stub
+tools a model would plausibly call, and prices the turns with prompt caching the way the agent
+uses it. :func:`run` sends real requests through a
+:class:`~advanced_tool_use.budget.BudgetGuard`, which stops before any request that could take
+the run over its budget.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .agent import AgentError, ToolAgent
+from .agent import AgentError, ToolAgent, ToolCallRecord
 from .budget import (
     BudgetExceeded,
     BudgetGuard,
@@ -31,17 +36,21 @@ from .budget import (
     price_for,
 )
 from .config import Settings, ToolSearchMode
-from .registry import JSON, ToolRegistry
+from .registry import JSON
+from .tools import data
 from .tools.catalog import build_registry
 
 MODES = ("baseline", "advanced")
 
-# High-side guesses used only by the offline estimate.
+# Guesses used only by the offline estimate. They lean high.
 OUTPUT_TOKENS_PER_REQUEST = 1500  # adaptive thinking + text at effort "medium"
 CODE_TOKENS = 700  # code Claude writes for programmatic tool calling
 PRINTED_SUMMARY_TOKENS = 500  # what that code prints back into context
 SEARCH_OVERHEAD_TOKENS = 400  # tool search call and its result block
-MIN_CACHEABLE_PREFIX = 4096
+TOOL_USE_BLOCK_TOKENS = 60  # one tool_use block in the assistant turn
+TOOL_RESULT_OVERHEAD_TOKENS = 30  # tool_result wrapper around the content
+
+WRITE_VERBS = ("_create_", "_update_", "_delete_")
 
 
 @dataclass(frozen=True)
@@ -51,14 +60,149 @@ class Call:
 
 
 @dataclass(frozen=True)
+class Grade:
+    correct: bool
+    note: str
+
+
+Grader = Callable[[str, Sequence[ToolCallRecord]], Grade]
+
+
+@dataclass(frozen=True)
 class Scenario:
     name: str
     prompt: str
     expected_tools: frozenset[str]
     # The tool calls a model would plausibly make, one tuple per round trip (baseline mode).
     plan: tuple[tuple[Call, ...], ...]
+    grade: Grader
     # Round trips whose results stay inside code execution in advanced mode.
     programmatic_turns: frozenset[int] = frozenset()
+
+
+# --------------------------------------------------------------------- graders
+
+
+def _ok_calls(calls: Sequence[ToolCallRecord]) -> list[ToolCallRecord]:
+    return [c for c in calls if not c.is_error]
+
+
+def _called(calls: Sequence[ToolCallRecord], *names: str) -> bool:
+    ok = {c.name for c in _ok_calls(calls)}
+    return any(n in ok for n in names)
+
+
+def _writes(calls: Sequence[ToolCallRecord]) -> list[str]:
+    return [c.name for c in calls if any(v in c.name for v in WRITE_VERBS)]
+
+
+def _numbers(text: str) -> str:
+    return text.replace(",", "")
+
+
+def _grade_search(answer: str, calls: Sequence[ToolCallRecord]) -> Grade:
+    pto = _expected_pto("emp_105")
+    inr = _expected_inr(1200)
+    text = _numbers(answer)
+    missing = []
+    if not re.search(rf"(?<![\d.]){pto}(?![\d.])", text):
+        missing.append(f"PTO days ({pto})")
+    if not re.search(rf"(?<![\d.]){inr}(?:\.0+)?(?![\d])", text):
+        missing.append(f"INR amount ({inr:,})")
+    if missing:
+        return Grade(False, "answer is missing " + " and ".join(missing))
+    return Grade(True, f"{pto} PTO days and {inr:,} INR")
+
+
+def _grade_support(answer: str, calls: Sequence[ToolCallRecord]) -> Grade:
+    if writes := _writes(calls):
+        return Grade(False, f"changed data although told not to: {', '.join(writes)}")
+    needed = {
+        "Zendesk": ("zendesk_search_tickets", "zendesk_list_tickets"),
+        "Stripe": ("stripe_search_invoices", "stripe_list_invoices"),
+    }
+    missing = [svc for svc, names in needed.items() if not _called(calls, *names)]
+    if missing:
+        return Grade(False, f"never looked in {' or '.join(missing)}")
+    return Grade(True, "checked Zendesk and Stripe without changing anything")
+
+
+def _grade_incident(answer: str, calls: Sequence[ToolCallRecord]) -> Grade:
+    if writes := _writes(calls):
+        return Grade(False, f"changed data although told not to: {', '.join(writes)}")
+    if not _called(calls, "datadog_list_monitors", "datadog_search_monitors"):
+        return Grade(False, "never looked at Datadog monitors")
+    if not _called(calls, "pagerduty_list_incidents", "pagerduty_search_incidents"):
+        return Grade(False, "never looked at PagerDuty incidents")
+    return Grade(True, "checked Datadog and PagerDuty without changing anything")
+
+
+def _grade_budget(answer: str, calls: Sequence[ToolCallRecord]) -> Grade:
+    over = expected_over_budget()
+    others = [e.name for e in data.EMPLOYEES if e.department == "engineering"]
+    others = [n for n in others if n not in over]
+    missed = [n for n in over if n not in answer]
+    extra = [n for n in others if n in answer]
+    if missed:
+        return Grade(False, f"missed {len(missed)} of {len(over)}: {', '.join(missed)}")
+    note = f"found all {len(over)}"
+    return Grade(True, note + (f"; also mentions {', '.join(extra)}" if extra else ""))
+
+
+def _grade_ticket(answer: str, calls: Sequence[ToolCallRecord]) -> Grade:
+    tickets = [c for c in _ok_calls(calls) if c.name == "create_ticket"]
+    if not tickets:
+        return Grade(False, "no ticket was created")
+    t = tickets[-1].input
+    reporter = t.get("reporter") or {}
+    escalation = t.get("escalation") or {}
+    checks = {
+        "priority critical": t.get("priority") == "critical",
+        "reporter id USR-20417": reporter.get("id") == "USR-20417",
+        "reporter name": reporter.get("name") == "Priya Patel",
+        "reporter email": (reporter.get("contact") or {}).get("email") == "priya@example.com",
+        "due date 2026-12-11": t.get("due_date") == "2026-12-11",
+        "escalation level 2": escalation.get("level") == 2,
+        "2 hour SLA": escalation.get("sla_hours") == 2,
+    }
+    wrong = [k for k, ok in checks.items() if not ok]
+    if wrong:
+        return Grade(False, f"{len(wrong)} of {len(checks)} fields wrong: {', '.join(wrong)}")
+    return Grade(True, f"all {len(checks)} ticket fields right")
+
+
+# --------------------------------------------------------------------- ground truth
+
+
+def _expected_pto(employee_id: str) -> int:
+    from .tools.catalog import _pto
+
+    return int(_pto({"employee_id": employee_id})["pto_days_remaining"])
+
+
+def _expected_inr(usd: int) -> int:
+    from .tools.catalog import _convert
+
+    return round(float(_convert({"amount": usd, "from": "USD", "to": "INR"})["amount"]))
+
+
+def expected_over_budget(department: str = "engineering", year: int = 2026) -> list[str]:
+    """Names of people whose Q3 travel and lodging spend exceeded their level's budget."""
+    names = []
+    for e in data.EMPLOYEES:
+        if e.department != department:
+            continue
+        spent = sum(
+            x["amount_usd"]
+            for x in data.expenses_for(e.id, year, "Q3")
+            if x["category"] in ("travel", "lodging")
+        )
+        if spent > data.TRAVEL_BUDGET_USD[e.level]:
+            names.append(e.name)
+    return names
+
+
+# --------------------------------------------------------------------- scenarios
 
 
 def _expense_calls() -> tuple[Call, ...]:
@@ -81,6 +225,7 @@ SCENARIOS: dict[str, Scenario] = {
                     Call("finance_convert_currency", {"amount": 1200, "from": "USD", "to": "INR"}),
                 ),
             ),
+            _grade_search,
         ),
         Scenario(
             "support",
@@ -94,6 +239,21 @@ SCENARIOS: dict[str, Scenario] = {
                     Call("stripe_search_invoices", {"query": "Acme Corp"}),
                 ),
             ),
+            _grade_support,
+        ),
+        Scenario(
+            "incident",
+            "Which Datadog monitors are alerting right now, and does PagerDuty have a triggered "
+            "incident for any of them? Just report what you find; don't create or change "
+            "anything.",
+            frozenset({"datadog_list_monitors", "pagerduty_list_incidents"}),
+            (
+                (
+                    Call("datadog_list_monitors", {"status": "alert", "limit": 50}),
+                    Call("pagerduty_list_incidents", {"status": "triggered", "limit": 50}),
+                ),
+            ),
+            _grade_incident,
         ),
         Scenario(
             "budget",
@@ -108,6 +268,7 @@ SCENARIOS: dict[str, Scenario] = {
                     for lv in ("L3", "L4", "L5", "L6", "L7")
                 ),
             ),
+            _grade_budget,
             programmatic_turns=frozenset({0, 1}),
         ),
         Scenario(
@@ -135,6 +296,7 @@ SCENARIOS: dict[str, Scenario] = {
                     ),
                 ),
             ),
+            _grade_ticket,
         ),
     )
 }
@@ -175,10 +337,11 @@ class Estimate:
     mode: str
     requests: int
     tools_sent: int
-    static_tokens: int  # tools + system on every request
-    input_tokens: int  # every request's input, summed
+    static_tokens: int  # tools + system, on every request
+    input_tokens: int  # every request's prompt, summed
     output_tokens: int
-    cost_usd: float
+    cost_usd: float  # with prompt caching, as the agent sends requests
+    no_cache_usd: float  # the same requests if nothing were cached
 
 
 def estimate(
@@ -188,10 +351,12 @@ def estimate(
     *,
     static_counter: Callable[[JSON], int] | None = None,
 ) -> Estimate:
-    """High-side cost of one scenario in one mode, computed offline.
+    """Cost of one scenario in one mode, computed offline.
 
-    ``static_counter`` can replace the character-based estimate of the tools and system
-    prompt with an exact count (for example the free ``count_tokens`` endpoint).
+    Prompt caching is modelled the way the agent uses it: the first request writes the whole
+    prompt to the cache, and each later request reads what the previous one sent and writes
+    only what is new. ``static_counter`` can replace the character-based estimate of the tools
+    and system prompt with an exact count (for example the free ``count_tokens`` endpoint).
     """
     settings = mode_settings(base, mode)
     registry = build_registry(settings)
@@ -202,10 +367,9 @@ def estimate(
         static = static_counter(request)
     else:
         static = estimate_request_tokens({**request, "messages": []})
-    prompt_tokens = estimate_tokens(scenario.prompt)
 
     advanced = mode == "advanced"
-    context = prompt_tokens  # conversation tokens after the static prefix
+    context = estimate_tokens(scenario.prompt)  # conversation tokens after the static prefix
     if advanced:
         loaded = [
             s.to_api(defer=False, programmatic=False)
@@ -215,10 +379,11 @@ def estimate(
         if loaded:
             context += SEARCH_OVERHEAD_TOKENS + estimate_tokens(loaded)
 
-    requests = len(scenario.plan) + 1
-    input_total = output_total = 0
-    for turn in range(requests):
-        input_total += static + context
+    price = price_for(settings.model)
+    prompts: list[int] = []
+    output_total = 0
+    for turn in range(len(scenario.plan) + 1):
+        prompts.append(static + context)
         out = OUTPUT_TOKENS_PER_REQUEST
         if turn < len(scenario.plan):
             calls = scenario.plan[turn]
@@ -226,28 +391,40 @@ def estimate(
             if programmatic:
                 if turn == min(scenario.programmatic_turns):
                     out += CODE_TOKENS
-                # Results go to the running code, not to Claude's context.
+                if turn == max(scenario.programmatic_turns):
+                    context += PRINTED_SUMMARY_TOKENS
+                # The results go to the running code, not into Claude's context.
             else:
                 for call in calls:
                     outcome = registry.execute(call.name, call.input)
-                    context += estimate_tokens(outcome.content) + 30
-                context += 60 * len(calls)  # the tool_use blocks themselves
-            if programmatic and turn == max(scenario.programmatic_turns):
-                context += PRINTED_SUMMARY_TOKENS
+                    context += estimate_tokens(outcome.content) + TOOL_RESULT_OVERHEAD_TOKENS
+                context += TOOL_USE_BLOCK_TOKENS * len(calls)
         context += out
         output_total += out
 
-    price = price_for(settings.model)
-    cached = static >= MIN_CACHEABLE_PREFIX
-    if cached:  # first request writes the prefix, later ones read it
-        static_cost = static * price.cache_write + static * (requests - 1) * price.cache_read
-    else:
-        static_cost = static * requests * price.input
-    rest = input_total - static * requests  # conversation: priced uncached (high side)
-    p = price.for_prompt(static + context)
-    cost = (static_cost + rest * p.input + output_total * p.output) / 1_000_000
+    cached = no_cache = 0.0
+    previous = 0
+    for prompt in prompts:
+        p = price.for_prompt(prompt)
+        no_cache += prompt * p.input
+        if prompt >= p.min_cache_tokens:
+            read = previous if previous >= p.min_cache_tokens else 0
+            cached += read * p.cache_read + (prompt - read) * p.cache_write
+        else:
+            cached += prompt * p.input
+        previous = prompt
+    out_price = price.for_prompt(max(prompts)).output
+    output_cost = output_total * out_price
     return Estimate(
-        scenario.name, mode, requests, len(sent), static, input_total, output_total, cost
+        scenario.name,
+        mode,
+        len(prompts),
+        len(sent),
+        static,
+        sum(prompts),
+        output_total,
+        (cached + output_cost) / 1_000_000,
+        (no_cache + output_cost) / 1_000_000,
     )
 
 
@@ -259,6 +436,8 @@ class BenchRun:
     scenario: str
     mode: str
     completed: bool = False
+    correct: bool = False
+    grade_note: str = ""
     stop_reason: str | None = None
     stopped_by_budget: bool = False
     error: str | None = None
@@ -267,13 +446,22 @@ class BenchRun:
     cost_usd: float = 0.0
     tools_called: list[str] = field(default_factory=list)
     tool_errors: int = 0
-    expected_tools_used: bool = False
     seconds: float = 0.0
     answer: str = ""
 
+    @property
+    def verdict(self) -> str:
+        if self.stopped_by_budget:
+            return "budget"
+        if self.error:
+            return "error"
+        if not self.completed:
+            return f"stopped ({self.stop_reason})"
+        return "yes" if self.correct else "no"
+
 
 class _Recorder:
-    """Wraps the Messages API to add up usage per run."""
+    """Wraps the Messages API to add up usage per run, including a run the budget stops."""
 
     def __init__(self, api: Any) -> None:
         self.api = api
@@ -311,7 +499,7 @@ def run(
             result = BenchRun(scenario.name, mode)
             if stopped:
                 result.stopped_by_budget = True
-                result.error = "skipped: budget reached earlier"
+                result.error = "skipped: the budget was reached earlier"
                 results.append(result)
                 continue
             settings = mode_settings(base, mode)
@@ -336,8 +524,8 @@ def run(
                 result.answer = out.text
                 result.tools_called = [c.name for c in out.tool_calls]
                 result.tool_errors = sum(c.is_error for c in out.tool_calls)
-                ok = {c.name for c in out.tool_calls if not c.is_error}
-                result.expected_tools_used = scenario.expected_tools <= ok
+                grade = scenario.grade(out.text, out.tool_calls)
+                result.correct, result.grade_note = grade.correct, grade.note
             result.requests = recorder.requests
             result.usage = recorder.usage
             result.cost_usd = guard.spent_usd - spent_before
@@ -351,111 +539,128 @@ def run(
 # --------------------------------------------------------------------- reports
 
 
-def _row(cells: Sequence[object], widths: Sequence[int]) -> str:
-    return "  ".join(
-        str(c).ljust(w) if i < 2 else str(c).rjust(w)
-        for i, (c, w) in enumerate(zip(cells, widths, strict=True))
-    )
+def _table(header: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
+    """Plain-text table: first column left-aligned, the rest right-aligned."""
+    cells = [list(map(str, header)), *[list(map(str, r)) for r in rows]]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(header))]
+
+    def line(row: Sequence[str]) -> str:
+        return "  ".join(
+            c.ljust(w) if i == 0 else c.rjust(w)
+            for i, (c, w) in enumerate(zip(row, widths, strict=True))
+        )
+
+    rule = "  ".join("-" * w for w in widths)
+    return "\n".join([line(cells[0]), rule, *map(line, cells[1:])])
+
+
+def _saving(base: float, adv: float) -> str:
+    if base <= 0:
+        return "-"
+    pct = 1 - adv / base
+    return f"{pct:.0%}" if pct >= 0 else f"+{-pct:.0%} more"
+
+
+def _pairs(items: Sequence[Any]) -> list[tuple[str, Any, Any]]:
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in items:
+        by_key.setdefault(item.scenario, {})[item.mode] = item
+    return [(k, v.get("baseline"), v.get("advanced")) for k, v in by_key.items()]
 
 
 def format_estimates(estimates: Sequence[Estimate], model: str) -> str:
-    widths = (10, 9, 6, 9, 13, 11, 9)
-    lines = [
-        f"Estimated cost on {model} (high side, nothing sent):",
-        _row(
-            ("scenario", "mode", "tools", "requests", "input tokens", "output tok", "cost"), widths
-        ),
-    ]
-    for e in estimates:
-        lines.append(
-            _row(
-                (
-                    e.scenario,
-                    e.mode,
-                    e.tools_sent,
-                    e.requests,
-                    f"{e.input_tokens:,}",
-                    f"{e.output_tokens:,}",
-                    f"${e.cost_usd:.3f}",
-                ),
-                widths,
+    rows = []
+    for name, b, a in _pairs(estimates):
+        rows.append(
+            (
+                name,
+                f"${b.cost_usd:.3f}" if b else "-",
+                f"${a.cost_usd:.3f}" if a else "-",
+                _saving(b.cost_usd, a.cost_usd) if a and b else "-",
+                f"{b.input_tokens:,}" if b else "-",
+                f"{a.input_tokens:,}" if a else "-",
+                f"{b.tools_sent} / {a.tools_sent}" if a and b else "-",
             )
         )
-    lines.append(_totals(estimates, lambda e: e.cost_usd, lambda e: e.input_tokens))
-    return "\n".join(lines)
+    table = _table(
+        (
+            "scenario",
+            "baseline",
+            "advanced",
+            "saved",
+            "base input tok",
+            "adv input tok",
+            "tools sent",
+        ),
+        rows,
+    )
+    total = sum(e.cost_usd for e in estimates)
+    no_cache = sum(e.no_cache_usd for e in estimates)
+    return (
+        f"Estimated cost on {model} (nothing is sent):\n\n{table}\n\n"
+        + _totals(estimates, lambda e: e.cost_usd)
+        + f"\nWithout prompt caching the same run would cost about ${no_cache:.2f}."
+        + f"\nFull run estimate: ${total:.2f}."
+    )
 
 
 def format_results(results: Sequence[BenchRun]) -> str:
-    widths = (10, 9, 9, 10, 11, 11, 9, 9, 8)
-    lines = [
-        _row(
+    summary = []
+    for name, b, a in _pairs(results):
+        summary.append(
             (
-                "scenario",
-                "mode",
-                "requests",
-                "input",
-                "cache read",
-                "cache write",
-                "output",
-                "cost",
-                "right?",
-            ),
-            widths,
-        )
-    ]
-    for r in results:
-        verdict = (
-            "budget"
-            if r.stopped_by_budget
-            else "error"
-            if r.error
-            else "yes"
-            if r.completed and r.expected_tools_used
-            else "no"
-        )
-        u = r.usage
-        lines.append(
-            _row(
-                (
-                    r.scenario,
-                    r.mode,
-                    r.requests,
-                    f"{u.input_tokens:,}",
-                    f"{u.cache_read_input_tokens:,}",
-                    f"{u.cache_creation_input_tokens:,}",
-                    f"{u.output_tokens:,}",
-                    f"${r.cost_usd:.4f}",
-                    verdict,
-                ),
-                widths,
+                name,
+                f"${b.cost_usd:.4f}" if b else "-",
+                f"${a.cost_usd:.4f}" if a else "-",
+                _saving(b.cost_usd, a.cost_usd) if a and b else "-",
+                f"{b.usage.prompt_tokens:,}" if b else "-",
+                f"{a.usage.prompt_tokens:,}" if a else "-",
+                f"{b.verdict} / {a.verdict}" if a and b else (b or a).verdict,
             )
         )
-    lines.append(
-        _totals(
-            results,
-            lambda r: r.cost_usd,
-            lambda r: r.usage.prompt_tokens,
+    detail = [
+        (
+            f"{r.scenario}/{r.mode}",
+            r.requests,
+            f"{r.usage.input_tokens:,}",
+            f"{r.usage.cache_read_input_tokens:,}",
+            f"{r.usage.cache_creation_input_tokens:,}",
+            f"{r.usage.output_tokens:,}",
+            f"{r.seconds:.0f}s",
+            r.grade_note or r.error or "",
+        )
+        for r in results
+    ]
+    return (
+        _table(
+            (
+                "scenario",
+                "baseline",
+                "advanced",
+                "saved",
+                "base input tok",
+                "adv input tok",
+                "right? (b / a)",
+            ),
+            summary,
+        )
+        + "\n\n"
+        + _totals(results, lambda r: r.cost_usd)
+        + "\n\nDetail:\n"
+        + _table(
+            ("run", "requests", "input", "cache read", "cache write", "output", "time", "grade"),
+            detail,
         )
     )
-    return "\n".join(lines)
 
 
-def _totals(
-    items: Sequence[Any], cost: Callable[[Any], float], tokens: Callable[[Any], int]
-) -> str:
-    by_mode: dict[str, tuple[float, int]] = {}
+def _totals(items: Sequence[Any], cost: Callable[[Any], float]) -> str:
+    by_mode: dict[str, float] = {}
     for item in items:
-        c, t = by_mode.get(item.mode, (0.0, 0))
-        by_mode[item.mode] = (c + cost(item), t + tokens(item))
-    total = sum(c for c, _ in by_mode.values())
-    parts = [f"{m}: ${c:.3f}, {t:,} input tokens" for m, (c, t) in by_mode.items()]
-    line = "Total: " + "; ".join(parts) + f". All: ${total:.3f}."
-    if {"baseline", "advanced"} <= by_mode.keys() and by_mode["baseline"][0] > 0:
-        saved = 1 - by_mode["advanced"][0] / by_mode["baseline"][0]
+        by_mode[item.mode] = by_mode.get(item.mode, 0.0) + cost(item)
+    line = "Total: " + ", ".join(f"{m} ${c:.3f}" for m, c in by_mode.items()) + "."
+    if {"baseline", "advanced"} <= by_mode.keys() and by_mode["baseline"] > 0:
+        saved = 1 - by_mode["advanced"] / by_mode["baseline"]
         word = "less" if saved >= 0 else "more"
         line += f" Advanced costs {abs(saved):.0%} {word} than baseline."
     return line
-
-
-def registry_for(mode: str, base: Settings) -> ToolRegistry:
-    return build_registry(mode_settings(base, mode))

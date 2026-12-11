@@ -132,3 +132,32 @@ def test_agent_records_every_response(settings: Settings) -> None:
     assert guard.requests == 2
     assert guard.spent_usd == pytest.approx(2 * (10 * 4 + 5 * 20) / M)
     assert api.calls[0]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_estimate_counts_deferred_tools_once_tool_search_loads_them() -> None:
+    from advanced_tool_use.budget import estimate_request_tokens
+
+    big = {"name": "zendesk_search_tickets", "defer_loading": True, "description": "x" * 3000}
+    request = {"tools": [big], "messages": [{"role": "user", "content": "hi"}]}
+    before = estimate_request_tokens(request)
+    loaded = {
+        **request,
+        "messages": [
+            *request["messages"],
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_search_tool_result",
+                        "content": {
+                            "type": "tool_search_tool_search_result",
+                            "tool_references": [
+                                {"type": "tool_reference", "tool_name": "zendesk_search_tickets"}
+                            ],
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+    assert estimate_request_tokens(loaded) > before + 900

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from advanced_tool_use import bench
+from advanced_tool_use.agent import ToolCallRecord
 from advanced_tool_use.budget import BudgetGuard
 from advanced_tool_use.cli import main
 from advanced_tool_use.config import Settings
@@ -56,7 +57,7 @@ def _search_script() -> list[object]:
             tool_use("a", "hr_get_pto_balance", {"employee_id": "emp_105"}),
             tool_use("b", "finance_convert_currency", {"amount": 1200, "from": "USD", "to": "INR"}),
         ),
-        response("end_turn", text("12 days; about 100,000 INR")),
+        response("end_turn", text("emp_105 has 3 PTO days left, and 1,200 USD is 99,840 INR.")),
     ]
 
 
@@ -65,7 +66,7 @@ def test_run_compares_both_modes() -> None:
     guard = BudgetGuard(BASE.model, 1.0)
     results = bench.run([bench.SCENARIOS["search"]], bench.MODES, BASE, guard, messages_api=api)
     assert [r.mode for r in results] == ["baseline", "advanced"]
-    assert all(r.completed and r.expected_tools_used and r.requests == 2 for r in results)
+    assert all(r.completed and r.correct and r.requests == 2 for r in results)
     assert sum(r.cost_usd for r in results) == pytest.approx(guard.spent_usd)
     baseline_tools = api.calls[0]["tools"]
     advanced_tools = api.calls[2]["tools"]
@@ -109,3 +110,80 @@ def test_cli_spend_reads_the_ledger(
     monkeypatch.setenv("ATU_LEDGER_PATH", str(path))
     assert main(["spend"]) == 0
     assert "$1.2500 of $8.00" in capsys.readouterr().out
+
+
+def _rec(name: str, inp: dict[str, object] | None = None, err: bool = False) -> ToolCallRecord:
+    return ToolCallRecord(name, "id", "direct", err, 1.0, dict(inp or {}))
+
+
+def test_search_grader_checks_both_numbers() -> None:
+    g = bench.SCENARIOS["search"].grade
+    assert g("3 days and 99,840 INR", []).correct
+    assert g("3 days and 99840.00 INR", []).correct
+    assert not g("13 days and 99,840 INR", []).correct
+    assert not g("3 days and about 100,000 INR", []).correct
+
+
+def test_budget_grader_needs_every_name() -> None:
+    names = bench.expected_over_budget()
+    assert len(names) == 6
+    g = bench.SCENARIOS["budget"].grade
+    assert g("Over budget: " + ", ".join(names), []).correct
+    miss = g("Over budget: " + ", ".join(names[1:]), [])
+    assert not miss.correct and names[0] in miss.note
+
+
+def test_ticket_grader_checks_nested_fields() -> None:
+    sc = bench.SCENARIOS["ticket"]
+    good = dict(sc.plan[0][0].input)
+    assert sc.grade("", [_rec("create_ticket", good)]).correct
+    bad = {**good, "escalation": {"level": 2, "sla_hours": 4}}
+    res = sc.grade("", [_rec("create_ticket", bad)])
+    assert not res.correct and "SLA" in res.note
+    assert not sc.grade("", []).correct
+    assert not sc.grade("", [_rec("create_ticket", good, err=True)]).correct
+
+
+@pytest.mark.parametrize("name", ["support", "incident"])
+def test_read_only_graders_fail_on_writes(name: str) -> None:
+    sc = bench.SCENARIOS[name]
+    reads = [_rec(c.name, c.input) for c in sc.plan[0]]
+    assert sc.grade("", reads).correct
+    assert not sc.grade("", reads[:1]).correct
+    write = _rec(reads[0].name.replace("_list_", "_update_").replace("_search_", "_update_"))
+    assert "changed data" in sc.grade("", [*reads, write]).note
+
+
+def test_caching_makes_multi_turn_runs_cheaper() -> None:
+    for sc in bench.SCENARIOS.values():
+        for m in bench.MODES:
+            est = bench.estimate(sc, m, BASE)
+            assert est.cost_usd < est.no_cache_usd
+
+
+def test_prompts_below_the_cache_minimum_are_priced_uncached() -> None:
+    def saved(e: bench.Estimate) -> float:
+        return 1 - e.cost_usd / e.no_cache_usd
+
+    sc = bench.SCENARIOS["search"]
+    tiny = bench.estimate(sc, "advanced", BASE, static_counter=lambda r: 10)
+    normal = bench.estimate(sc, "advanced", BASE)
+    assert saved(tiny) < 0.01 < saved(normal)
+
+
+def test_summary_table_puts_modes_side_by_side() -> None:
+    ests = [bench.estimate(sc, m, BASE) for sc in bench.SCENARIOS.values() for m in bench.MODES]
+    out = bench.format_estimates(ests, BASE.model)
+    lines = [ln for ln in out.splitlines() if ln.split()[:1] and ln.split()[0] in bench.SCENARIOS]
+    assert len(lines) == len(bench.SCENARIOS)
+    assert all("%" in ln and "364 / " in ln for ln in lines)
+    assert "Without prompt caching" in out and "Full run estimate" in out
+
+
+def test_results_show_wrong_answers() -> None:
+    script = [*_search_script()[:1], response("end_turn", text("No idea."))]
+    api = FakeMessages(*script)
+    guard = BudgetGuard(BASE.model, 1.0)
+    (res,) = bench.run([bench.SCENARIOS["search"]], ["baseline"], BASE, guard, messages_api=api)
+    assert res.completed and not res.correct and res.verdict == "no"
+    assert "missing" in bench.format_results([res])

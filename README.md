@@ -48,8 +48,16 @@ Stripe, Datadog, PagerDuty, Okta, Kubernetes and GitLab; `tools/large_catalog.py
 | `baseline` | all 364 sent on every request | every result goes into Claude's context | off |
 | `advanced` | 5 loaded, the rest found by tool search (BM25) | programmatic tool calling keeps bulk results in code | on |
 
-Scenarios: `search` (PTO balance + currency conversion), `support` (Zendesk + Stripe lookups),
-`budget` (20 people and ~2,000 expense rows) and `ticket` (a nested ticket with formats to get right).
+Five scenarios, each graded against answers computed from the same deterministic data:
+
+| Scenario | What Claude has to do | Graded right when |
+| --- | --- | --- |
+| `search` | find two tools among 364 (PTO balance, currency conversion) | the answer has both exact numbers |
+| `support` | look up Zendesk tickets and Stripe invoices, change nothing | both services were read and nothing was written |
+| `incident` | cross-check Datadog alerts with PagerDuty incidents, change nothing | both services were read and nothing was written |
+| `budget` | 20 people, ~2,000 expense rows, 5 budget levels | all 6 people over budget are named |
+| `ticket` | a nested ticket with ids, dates and an SLA | all 7 fields in the created ticket are right |
+
 Every generated tool is a local stub, so nothing outside the Claude API is called or changed.
 
 ```bash
@@ -60,24 +68,35 @@ atu bench --run --model claude-sonnet-5-5   # cheaper model
 atu bench --run --scenario budget --budget 1.00
 ```
 
-It prints input, cache-read, cache-write and output tokens, cost, and whether the right tools
-were called, side by side, and saves the full results as JSON in `bench-results/`.
+It prints one row per scenario with both modes side by side (cost, % saved, input tokens and
+whether each answer was right), then a detail table with input, cache-read, cache-write and output
+tokens and the grader's note, and saves the full results as JSON in `bench-results/`:
 
-High-side estimate for a full run (all 4 scenarios, both modes, effort `medium`):
+```
+scenario  baseline  advanced  saved  base input tok  adv input tok  tools sent
+--------  --------  --------  -----  --------------  -------------  ----------
+search      $0.371    $0.077    79%         118,155          4,937     364 / 5
+budget      $0.929    $0.131    86%         281,650          9,424     364 / 5
+```
+
+High-side estimate for a full run (all 5 scenarios, both modes, effort `medium`):
 
 | Model | Baseline | Advanced | Full run |
 | --- | --- | --- | --- |
-| `claude-opus-5-5` | $1.94 | $0.39 | **about $2.33** |
-| `claude-sonnet-5-5` | $0.97 | $0.19 | about $1.17 |
-| `claude-haiku-5-5` | $0.10 | $0.01 | about $0.11 |
+| `claude-opus-5-5` | $2.42 | $0.45 | **about $2.88** |
+| `claude-sonnet-5-5` | $1.21 | $0.23 | about $1.44 |
+| `claude-haiku-5-5` | $0.13 | $0.01 | about $0.14 |
 
-The estimate prices the conversation as uncached and assumes generous output, so real runs
-usually cost less. Code execution (used by programmatic tool calling) is billed by container time,
+The estimate prices prompt caching the way the agent uses it: the first request writes the
+prompt to the cache at 1.25x the input price, and each later request reads the earlier part at
+the cache-read price and writes only what is new. Prompts under the model's cache minimum are
+priced uncached. Without caching the same Opus run would be about $3.83. Output is assumed
+generous (1,500 tokens a request), so real runs usually cost less. Code execution (used by programmatic tool calling) is billed by container time,
 separately from tokens; see Anthropic's pricing page.
 
 ### Spend limits (enforced in code)
 
-- `ATU_BUDGET_USD` (default **$3.00**): the most one CLI run or one benchmark may spend.
+- `ATU_BUDGET_USD` (default **$4.00**): the most one CLI run or one benchmark may spend.
 - `ATU_SPEND_CAP_USD` (default **$8.00**): the most all runs together may spend, tracked in a
   local ledger file (`ATU_LEDGER_PATH`, default `.atu/spend.json`). A budget above the cap is refused.
 

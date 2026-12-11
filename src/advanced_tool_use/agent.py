@@ -61,6 +61,7 @@ class ToolCallRecord:
     caller: str  # "direct" or the code execution version that called it
     is_error: bool
     duration_ms: float
+    input: JSON = field(default_factory=dict)
 
 
 @dataclass
@@ -214,7 +215,11 @@ class ToolAgent:
                     ms,
                     extra={"tool": block.name, "caller": caller, "is_error": outcome.is_error},
                 )
-                records.append(ToolCallRecord(block.name, block.id, caller, outcome.is_error, ms))
+                records.append(
+                    ToolCallRecord(
+                        block.name, block.id, caller, outcome.is_error, ms, dict(block.input or {})
+                    )
+                )
                 results.append(outcome.to_block(block.id))
         finally:
             pool.shutdown(wait=False, cancel_futures=True)

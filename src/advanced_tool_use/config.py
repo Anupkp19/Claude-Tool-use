@@ -99,7 +99,7 @@ class Settings:
     # "demo": the 16 demo tools. "large": the demo tools plus ~350 generated ones.
     catalog: str = "demo"
     # Hard spend limits, enforced before every request (see budget.py).
-    budget_usd: float = 3.0  # per run of the CLI
+    budget_usd: float = 4.0  # per run of the CLI
     spend_cap_usd: float = 8.0  # across all runs, tracked in the ledger file
     ledger_path: str = ".atu/spend.json"
 

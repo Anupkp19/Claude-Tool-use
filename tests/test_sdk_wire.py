@@ -134,7 +134,10 @@ def test_real_sdk_bench_run_with_budget() -> None:
                 },
             ],
         ),
-        _message("end_turn", [{"type": "text", "text": "Done."}]),
+        _message(
+            "end_turn",
+            [{"type": "text", "text": "emp_105 has 3 days left; 1,200 USD is 99,840 INR."}],
+        ),
     ] * 2
     bodies: list[dict[str, Any]] = []
 
@@ -151,7 +154,7 @@ def test_real_sdk_bench_run_with_budget() -> None:
     results = bench.run(
         [bench.SCENARIOS["search"]], bench.MODES, base, guard, messages_api=client.beta.messages
     )
-    assert all(r.completed and r.expected_tools_used for r in results)
+    assert all(r.completed and r.correct for r in results), [r.grade_note for r in results]
     assert guard.requests == 4
     assert guard.spent_usd == pytest.approx(4 * (50 * 4 + 20 * 20) / 1e6)
     assert bodies[0]["cache_control"] == {"type": "ephemeral"}

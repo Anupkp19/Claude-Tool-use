@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -38,6 +39,8 @@ class Price:
     cache_read: float
     # 5-minute cache writes cost 1.25x the input price.
     cache_write_multiplier: float = 1.25
+    # Shorter prompts are not cached even with a cache_control marker.
+    min_cache_tokens: int = 512
     # Claude Haiku 5.5 charges more for prompts above 100K tokens.
     long_prompt_threshold: int | None = None
     long_input: float | None = None
@@ -53,15 +56,20 @@ class Price:
             return self
         assert self.long_input is not None and self.long_output is not None
         ratio = self.long_input / self.input
-        return Price(self.long_input, self.long_output, self.cache_read * ratio)
+        return Price(
+            self.long_input,
+            self.long_output,
+            self.cache_read * ratio,
+            min_cache_tokens=self.min_cache_tokens,
+        )
 
 
 PRICES: dict[str, Price] = {
     "claude-opus-5-5": Price(input=4.00, output=20.00, cache_read=0.20),
     # Models a refusal fallback can route to, so their spend is counted correctly.
     "claude-opus-5": Price(input=5.00, output=25.00, cache_read=0.50),
-    "claude-opus-4-8": Price(input=5.00, output=25.00, cache_read=0.50),
-    "claude-sonnet-5": Price(input=2.00, output=10.00, cache_read=0.20),
+    "claude-opus-4-8": Price(input=5.00, output=25.00, cache_read=0.50, min_cache_tokens=1024),
+    "claude-sonnet-5": Price(input=2.00, output=10.00, cache_read=0.20, min_cache_tokens=1024),
     "claude-sonnet-5-5": Price(input=2.00, output=10.00, cache_read=0.10),
     "claude-haiku-5-5": Price(
         input=0.10,
@@ -151,15 +159,23 @@ def estimate_tokens(obj: Any) -> int:
     return int(len(text) / CHARS_PER_TOKEN) + 1
 
 
+_TOOL_REFERENCE = re.compile(r'"tool_name":\s*"([A-Za-z0-9_-]{1,64})"')
+
+
 def estimate_request_tokens(request: Mapping[str, Any]) -> int:
-    """High-side input tokens for a Messages request. Deferred tools are not counted until
-    loaded, but their definitions come back in the history as tool references, so add a
-    margin for those through the safety factor in :class:`BudgetGuard`."""
-    tools = [t for t in request.get("tools", []) if not t.get("defer_loading")]
+    """High-side input tokens for a Messages request.
+
+    Deferred tools cost nothing until tool search loads them; once a ``tool_reference`` to
+    one appears in the history, its full definition is part of every later request.
+    """
+    tools = request.get("tools", [])
+    messages_json = json.dumps(request.get("messages", []), default=_jsonable)
+    loaded = set(_TOOL_REFERENCE.findall(messages_json))
+    sent = [t for t in tools if not t.get("defer_loading") or t.get("name") in loaded]
     return (
         estimate_tokens(request.get("system", ""))
-        + estimate_tokens(tools)
-        + estimate_tokens(request.get("messages", []))
+        + estimate_tokens(sent)
+        + estimate_tokens(messages_json)
     )
 
 
