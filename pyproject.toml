@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "claude-advanced-tool-use"
+version = "0.1.0"
+description = "Production-style starter for Claude's advanced tool use: tool search, programmatic tool calling and tool use examples."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "anthropic>=2.20,<3",
+    "jsonschema>=4.21,<5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.10",
+    "types-jsonschema",
+]
+
+[project.scripts]
+atu = "advanced_tool_use.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/advanced_tool_use"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+packages = ["advanced_tool_use"]
+mypy_path = "src"
