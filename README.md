@@ -16,20 +16,75 @@ It uses the official `anthropic` Python SDK and defaults to **Claude Opus 5.5** 
 > the current tool versions: `tool_search_tool_regex_20251119` / `tool_search_tool_bm25_20251119` and
 > `code_execution_20260120`.
 
-## Quick start
+## How to run it
+
+You need **Python 3.10 or newer** and git. GitHub's checks test it on Python 3.10, 3.12
+and 3.13. Commands are for macOS and Linux shells; Windows differences are noted inline.
+
+### 1. Get the code and install it
 
 ```bash
-git clone <this repo> && cd claude-advanced-tool-use
-python -m venv .venv && source .venv/bin/activate
+git clone https://github.com/Anupkp19/Claude-Tool-use.git
+cd Claude-Tool-use
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
+atu --help                         # should list: run, demo, tools, spend, bench
+```
 
-ant auth login            # or: export ANTHROPIC_API_KEY=...
-atu demo budget           # programmatic tool calling over ~2,000 expense rows
+### 2. Check that everything works (free, no API key needed)
+
+```bash
+pytest                             # 82 tests, no network calls
+atu tools                          # prints the exact tools array sent to Claude
+atu bench                          # cost estimate for the benchmark; nothing is sent
+atu spend                          # what has been spent so far ($0.00 on a fresh clone)
+```
+
+### 3. Add your Claude API key
+
+Create an API key in the Claude Console and set it in your shell:
+
+```bash
+export ANTHROPIC_API_KEY=sk-ant-...        # Windows PowerShell: $env:ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+Or keep it in a `.env` file (git ignores it) and load it into your shell:
+
+```bash
+cp .env.example .env               # then put your key after ANTHROPIC_API_KEY=
+set -a && source .env && set +a    # the tool does not read .env by itself
+```
+
+`ant auth login` also works instead of a key. Without either, any command that calls the API stops
+with `Not signed in` and exit code 2, and spends nothing.
+
+### 4. Run the demos (small real API calls)
+
+```bash
 atu demo search           # tool search finds deferred HR and finance tools
+atu demo budget           # programmatic tool calling over ~2,000 expense rows
 atu demo ticket           # tool use examples + an approval prompt before a side effect
 atu run "Which sales reps have the most PTO left?"
-atu tools                 # print the exact `tools` array that is sent
 ```
+
+`atu demo ticket` asks before creating the ticket; add `--yes` to approve without asking.
+To try a cheaper model, run `export ATU_MODEL=claude-sonnet-5-5` first. Each command prints what
+it spent, and none can spend more than `ATU_BUDGET_USD` ($4.00 by default).
+
+### 5. Run the benchmark
+
+```bash
+atu bench                                          # free estimate first
+atu bench --run --scenario search                  # one scenario, about $0.45
+atu bench --run                                    # everything: about $2.88 on Opus 5.5
+atu bench --run --model claude-sonnet-5-5          # about $1.44
+atu spend                                          # check the running total
+```
+
+`--run` refuses to start if the estimate is above what is left of the budget, and stops before any
+request that could go over it. Results print as a side-by-side table and are saved as JSON in
+`bench-results/`.
 
 Exit codes: `0` finished, `1` stopped early (refusal or `max_tokens`), `2` config or auth problem,
 `3` API error after retries, `4` the agent hit its turn limit, `5` stopped by the spend limit.
